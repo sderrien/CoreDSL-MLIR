@@ -1,0 +1,6 @@
+.node/
+.venv/
+src/
+.vscode/
+tsconfig.json
+*.vsix

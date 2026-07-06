@@ -1,0 +1,74 @@
+{
+  "name": "coredsl-vscode",
+  "displayName": "CoreDSL",
+  "description": "CoreDSL language support backed by the OpenHLS Python parser.",
+  "version": "0.1.0",
+  "publisher": "openhls",
+  "license": "UNLICENSED",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:coredsl"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "coredsl",
+        "aliases": [
+          "CoreDSL",
+          "coredsl"
+        ],
+        "extensions": [
+          ".core_desc"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "coredsl",
+        "scopeName": "source.coredsl",
+        "path": "./syntaxes/coredsl.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "CoreDSL",
+      "properties": {
+        "coredsl.pythonPath": {
+          "type": "string",
+          "default": "python",
+          "description": "Python interpreter used to run the CoreDSL language server."
+        },
+        "coredsl.repoPath": {
+          "type": "string",
+          "default": "",
+          "description": "OpenHLS repository root. Leave empty when the opened workspace is the OpenHLS root."
+        },
+        "coredsl.serverModule": {
+          "type": "string",
+          "default": "tools.coredsl_lsp",
+          "description": "Python module implementing the CoreDSL language server."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.90.0",
+    "@vscode/vsce": "^2.15.0",
+    "typescript": "^5.0.0"
+  }
+}

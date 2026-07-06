@@ -1,0 +1,6 @@
+.node/
+.python/
+.venv/
+node_modules/
+out/
+*.vsix

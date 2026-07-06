@@ -1,0 +1,79 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "CoreDSL",
+  "scopeName": "source.coredsl",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#types" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.block.coredsl",
+          "begin": "/\\*",
+          "end": "\\*/"
+        },
+        {
+          "name": "comment.line.double-slash.coredsl",
+          "match": "//.*$"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.coredsl",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.coredsl", "match": "\\\\." }
+          ]
+        },
+        {
+          "name": "string.quoted.single.coredsl",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            { "name": "constant.character.escape.coredsl", "match": "\\\\." }
+          ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.integer.coredsl",
+          "match": "\\b(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|\\d+'s?[bBoOdDhH][0-9a-fA-F_]+|\\d[0-9_]*)\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.coredsl",
+          "match": "\\b(?:if|else|for|while|do|switch|case|default|return|break|continue|spawn)\\b"
+        },
+        {
+          "name": "keyword.declaration.coredsl",
+          "match": "\\b(?:import|InstructionSet|Core|extends|provides|architectural_state|functions|instructions|always|encoding|assembly|behavior|extern|alias|const|volatile|static|register)\\b"
+        },
+        {
+          "name": "constant.language.boolean.coredsl",
+          "match": "\\b(?:true|false)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.coredsl",
+          "match": "\\b(?:struct|union|enum|unsigned|signed|char|short|int|long|float|double|bool|void)\\b"
+        }
+      ]
+    }
+  }
+}

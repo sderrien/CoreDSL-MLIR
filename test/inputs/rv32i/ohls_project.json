@@ -1,0 +1,10 @@
+{
+  "project_name": "rv32i_coredsl_array_value",
+  "frontend": "coredsl",
+  "top_function": "rv32i_cpu",
+  "coredsl_file": "RV32I.core_desc",
+  "coredsl_isa": "RV32I",
+  "coredsl_program_words": [115],
+  "coredsl_memory_depth": 64,
+  "target_clock_period_ps": 1000
+}

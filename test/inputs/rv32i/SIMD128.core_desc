@@ -1,0 +1,117 @@
+import "RV32I.core_desc"
+
+InstructionSet SIMD128 extends RV32I {
+    architectural_state {
+        unsigned<128> V[32];
+    }
+
+    instructions {
+        VADD8 {
+            encoding: 7'b0000000 :: vs2[4:0] :: vs1[4:0] :: 3'b000 :: vd[4:0] :: 7'b0001011;
+            assembly: {"vadd.b", "{name(vd)}, {name(vs1)}, {name(vs2)}"};
+            behavior: {
+                V[vd][7:0] = V[vs1][7:0] + V[vs2][7:0];
+                V[vd][15:8] = V[vs1][15:8] + V[vs2][15:8];
+                V[vd][23:16] = V[vs1][23:16] + V[vs2][23:16];
+                V[vd][31:24] = V[vs1][31:24] + V[vs2][31:24];
+                V[vd][39:32] = V[vs1][39:32] + V[vs2][39:32];
+                V[vd][47:40] = V[vs1][47:40] + V[vs2][47:40];
+                V[vd][55:48] = V[vs1][55:48] + V[vs2][55:48];
+                V[vd][63:56] = V[vs1][63:56] + V[vs2][63:56];
+                V[vd][71:64] = V[vs1][71:64] + V[vs2][71:64];
+                V[vd][79:72] = V[vs1][79:72] + V[vs2][79:72];
+                V[vd][87:80] = V[vs1][87:80] + V[vs2][87:80];
+                V[vd][95:88] = V[vs1][95:88] + V[vs2][95:88];
+                V[vd][103:96] = V[vs1][103:96] + V[vs2][103:96];
+                V[vd][111:104] = V[vs1][111:104] + V[vs2][111:104];
+                V[vd][119:112] = V[vs1][119:112] + V[vs2][119:112];
+                V[vd][127:120] = V[vs1][127:120] + V[vs2][127:120];
+            }
+        }
+
+        VADD16 {
+            encoding: 7'b0000001 :: vs2[4:0] :: vs1[4:0] :: 3'b000 :: vd[4:0] :: 7'b0001011;
+            assembly: {"vadd.h", "{name(vd)}, {name(vs1)}, {name(vs2)}"};
+            behavior: {
+                V[vd][15:0] = V[vs1][15:0] + V[vs2][15:0];
+                V[vd][31:16] = V[vs1][31:16] + V[vs2][31:16];
+                V[vd][47:32] = V[vs1][47:32] + V[vs2][47:32];
+                V[vd][63:48] = V[vs1][63:48] + V[vs2][63:48];
+                V[vd][79:64] = V[vs1][79:64] + V[vs2][79:64];
+                V[vd][95:80] = V[vs1][95:80] + V[vs2][95:80];
+                V[vd][111:96] = V[vs1][111:96] + V[vs2][111:96];
+                V[vd][127:112] = V[vs1][127:112] + V[vs2][127:112];
+            }
+        }
+
+        VADD32 {
+            encoding: 7'b0000010 :: vs2[4:0] :: vs1[4:0] :: 3'b000 :: vd[4:0] :: 7'b0001011;
+            assembly: {"vadd.w", "{name(vd)}, {name(vs1)}, {name(vs2)}"};
+            behavior: {
+                V[vd][31:0] = V[vs1][31:0] + V[vs2][31:0];
+                V[vd][63:32] = V[vs1][63:32] + V[vs2][63:32];
+                V[vd][95:64] = V[vs1][95:64] + V[vs2][95:64];
+                V[vd][127:96] = V[vs1][127:96] + V[vs2][127:96];
+            }
+        }
+
+        VMUL8 {
+            encoding: 7'b0000011 :: vs2[4:0] :: vs1[4:0] :: 3'b000 :: vd[4:0] :: 7'b0001011;
+            assembly: {"vmul.b", "{name(vd)}, {name(vs1)}, {name(vs2)}"};
+            behavior: V[vd] = V[vs1] * V[vs2];
+        }
+
+        VMUL16 {
+            encoding: 7'b0000100 :: vs2[4:0] :: vs1[4:0] :: 3'b000 :: vd[4:0] :: 7'b0001011;
+            assembly: {"vmul.h", "{name(vd)}, {name(vs1)}, {name(vs2)}"};
+            behavior: V[vd] = V[vs1] * V[vs2];
+        }
+
+        VMUL32 {
+            encoding: 7'b0000101 :: vs2[4:0] :: vs1[4:0] :: 3'b000 :: vd[4:0] :: 7'b0001011;
+            assembly: {"vmul.w", "{name(vd)}, {name(vs1)}, {name(vs2)}"};
+            behavior: V[vd] = V[vs1] * V[vs2];
+        }
+
+        VSHUFFLE {
+            encoding: imm[7:1] :: vs2[4:0] :: vs1[4:0] :: imm[0:0] :: 2'b00 :: vd[4:0] :: 7'b1011011;
+            assembly: {"vshuffle", "{name(vd)}, {name(vs1)}, {name(vs2)}, {imm:#0x}"};
+            behavior: {
+                V[vd][31:0] = V[vs1][(imm[1:0] * 32 + 31):(imm[1:0] * 32)];
+                V[vd][63:32] = V[vs1][(imm[3:2] * 32 + 31):(imm[3:2] * 32)];
+                V[vd][95:64] = V[vs2][(imm[5:4] * 32 + 31):(imm[5:4] * 32)];
+                V[vd][127:96] = V[vs2][(imm[7:6] * 32 + 31):(imm[7:6] * 32)];
+            }
+        }
+
+        VAMSK8 {
+            encoding: 7'b0000110 :: 5'b00000 :: vs1[4:0] :: 3'b001 :: rd[4:0] :: 7'b0001011;
+            assembly: {"vamsk.b", "{name(rd)}, {name(vs1)}"};
+            behavior: X[rd] = 0;
+        }
+
+        VAMSK16 {
+            encoding: 7'b0000111 :: 5'b00000 :: vs1[4:0] :: 3'b001 :: rd[4:0] :: 7'b0001011;
+            assembly: {"vamsk.h", "{name(rd)}, {name(vs1)}"};
+            behavior: X[rd] = 0;
+        }
+
+        VAMSK32 {
+            encoding: 7'b0001000 :: 5'b00000 :: vs1[4:0] :: 3'b001 :: rd[4:0] :: 7'b0001011;
+            assembly: {"vamsk.w", "{name(rd)}, {name(vs1)}"};
+            behavior: X[rd] = 0;
+        }
+
+        VLOAD {
+            encoding: imm[11:0] :: rs1[4:0] :: 3'b010 :: vd[4:0] :: 7'b0101011;
+            assembly: {"vload", "{name(vd)}, {imm}({name(rs1)})"};
+            behavior: V[vd] = V[vd];
+        }
+
+        VSTORE {
+            encoding: imm[11:5] :: vs2[4:0] :: rs1[4:0] :: 3'b011 :: imm[4:0] :: 7'b0101011;
+            assembly: {"vstore", "{name(vs2)}, {imm}({name(rs1)})"};
+            behavior: V[vs2] = V[vs2];
+        }
+    }
+}

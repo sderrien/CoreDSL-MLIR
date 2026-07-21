@@ -37,9 +37,9 @@ def _repo_root() -> Path:
     """
 
     for parent in Path(__file__).resolve().parents:
-        if (parent / "tools" / "coredsl_cli.py").is_file():
+        if (parent / "pyproject.toml").is_file() and (parent / "src" / "coredsl").is_dir():
             return parent
-    raise RuntimeError("could not locate OpenHLS repository root")
+    raise RuntimeError("could not locate the CoreDSL repository root")
 
 
 REPO_ROOT = _repo_root()

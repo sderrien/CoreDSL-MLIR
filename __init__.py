@@ -1,27 +1,10 @@
-"""CoreDSL support for OpenHLS.
+"""Compatibility shim for source-tree imports during the src-layout migration."""
 
-Role:
-Expose the CoreDSL parser and xDSL lowering entry points from one package so
-other tools can treat CoreDSL as a first-class structured language input.
+from pathlib import Path
 
-Goal:
-Keep the parser, AST, and xDSL dialect in one namespace and make the public
-entry points easy to discover.
-"""
+_SRC_PACKAGE = Path(__file__).parent / "src" / "coredsl"
+if _SRC_PACKAGE.is_dir():
+    __path__.append(str(_SRC_PACKAGE))
 
-from .parser import CoreDSLImportError, parse_file, parse_file_with_imports, parse_text
-from .dialect import CoreDSLLoweringError, build_iss_model, generate_rv32i_c_iss, lower_source_to_module, lower_source_to_ohls_cpu_module, lower_source_to_semantic_module, lower_source_to_switch_loop_coredsl_module
-
-__all__ = [
-    "CoreDSLLoweringError",
-    "CoreDSLImportError",
-    "build_iss_model",
-    "generate_rv32i_c_iss",
-    "lower_source_to_module",
-    "lower_source_to_ohls_cpu_module",
-    "lower_source_to_semantic_module",
-    "lower_source_to_switch_loop_coredsl_module",
-    "parse_file",
-    "parse_file_with_imports",
-    "parse_text",
-]
+from .api import *
+from .api import __all__

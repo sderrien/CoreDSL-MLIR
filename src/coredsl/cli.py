@@ -14,6 +14,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
+import subprocess
 from io import StringIO
 from pathlib import Path
 from typing import Any
@@ -85,6 +88,7 @@ def _project_paths(project_dir: Path, project_name: str) -> dict[str, Path]:
     iss_structured_dir = coredsl_dir / "03-iss-structured"
     prelegalized_dir = coredsl_dir / "prelegalized"
     spechls_dir = coredsl_dir / "04-spechls"
+    spechls_opt_dir = coredsl_dir / "04-spechls-opt"
     llvm_riscv_dir = coredsl_dir / "05-llvm-riscv"
     array_value_off_dir = coredsl_dir / "array_by_value_off"
     array_value_on_dir = coredsl_dir / "array_by_value_on"
@@ -99,6 +103,7 @@ def _project_paths(project_dir: Path, project_name: str) -> dict[str, Path]:
         "iss_structured_dir": iss_structured_dir,
         "prelegalized_dir": prelegalized_dir,
         "spechls_dir": spechls_dir,
+        "spechls_opt_dir": spechls_opt_dir,
         "llvm_riscv_dir": llvm_riscv_dir,
         "array_value_off_dir": array_value_off_dir,
         "array_value_on_dir": array_value_on_dir,
@@ -116,6 +121,7 @@ def _project_paths(project_dir: Path, project_name: str) -> dict[str, Path]:
         "coredsl_iss_structured_mlir": iss_structured_dir / f"{project_name}.iss.structured.mlir",
         "coredsl_prelegalized_ohls": prelegalized_dir / f"{project_name}.ohls.mlir",
         "coredsl_spechls_mlir": spechls_dir / f"{project_name}.spechls.mlir",
+        "coredsl_spechls_optimized_mlir": spechls_opt_dir / f"{project_name}.optimized.spechls.mlir",
         "coredsl_llvm_riscv_asm_mlir": llvm_riscv_dir / f"{project_name}.llvm-riscv-asm.mlir",
         "coredsl_llvm_riscv_tablegen": llvm_riscv_dir / f"{project_name}.td",
         "coredsl_comparison_json": coredsl_dir / f"{project_name}.array_value_compare.json",
@@ -124,6 +130,38 @@ def _project_paths(project_dir: Path, project_name: str) -> dict[str, Path]:
         "coredsl_simulator_llvm": simulator_dir / f"{project_name}.rv32i_iss.ll",
         "coredsl_switch_loop_mlir": simulator_dir / f"{project_name}.rv32i_iss.mlir",
     }
+
+
+def _run_spechls_opt(input_path: Path, output_path: Path) -> None:
+    """Optimize one generated SpecHLS artifact and retain its output in the project tree."""
+
+    configured = os.environ.get("SPECHLS_OPT")
+    candidates = [Path(configured)] if configured else []
+    candidates.extend(Path(path) for path in (shutil.which("spechls-opt"), str(Path.home() / ".local" / "bin" / "spechls-opt")) if path)
+    executable = next((path for path in candidates if path.is_file()), None)
+    if executable is None:
+        raise ManifestError("spechls-opt is required to emit the optimized SpecHLS artifact; set SPECHLS_OPT or add it to PATH")
+    run = subprocess.run(
+        [
+            str(executable),
+            str(input_path),
+            "--canonicalize",
+            "--cse",
+            # Canonicalization and CSE expose equal gamma arms; simplify-gammas
+            # then removes them and remaps selectors through generated LUTs.
+            "--simplify-gammas",
+            "--canonicalize",
+            "--cse",
+            "--verify-each",
+            "-o",
+            str(output_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if run.returncode:
+        raise ManifestError(f"spechls-opt failed:\n{run.stdout}{run.stderr}")
 
 
 def _render_module(module: ModuleOp) -> str:
@@ -548,6 +586,7 @@ def _lower_coredsl_project(manifest_path: Path) -> tuple[dict[str, Path], str]:
     paths["iss_structured_dir"].mkdir(parents=True, exist_ok=True)
     paths["prelegalized_dir"].mkdir(parents=True, exist_ok=True)
     paths["spechls_dir"].mkdir(parents=True, exist_ok=True)
+    paths["spechls_opt_dir"].mkdir(parents=True, exist_ok=True)
     paths["llvm_riscv_dir"].mkdir(parents=True, exist_ok=True)
 
     coredsl_source = parse_file_with_imports(coredsl_file)
@@ -581,11 +620,16 @@ def _lower_coredsl_project(manifest_path: Path) -> tuple[dict[str, Path], str]:
         paths["coredsl_llvm_riscv_tablegen"].write_text(generate_llvm_riscv_tablegen(llvm_riscv_module), encoding="utf-8")
         llvm_riscv_asm_mlir = paths["coredsl_llvm_riscv_asm_mlir"]
         llvm_riscv_tablegen = paths["coredsl_llvm_riscv_tablegen"]
-    switch_loop_module = lower_source_to_switch_loop_coredsl_module(coredsl_source, isa_name=str(payload["coredsl_isa"]).strip())
+    switch_loop_module = lower_source_to_switch_loop_coredsl_module(
+        coredsl_source,
+        isa_name=str(payload["coredsl_isa"]).strip(),
+        state_depth_overrides={"MEM": int(memory_depth)},
+    )
     spechls_source_module = switch_loop_module.clone()
     _canonicalize_spechls_source_module(spechls_source_module)
     spechls_module = lower_coredsl_module_to_spechls(spechls_source_module)
     paths["coredsl_spechls_mlir"].write_text(_render_module(spechls_module), encoding="utf-8")
+    _run_spechls_opt(paths["coredsl_spechls_mlir"], paths["coredsl_spechls_optimized_mlir"])
     _canonicalize_structured_coredsl_module(switch_loop_module)
     switch_loop_text = _render_module(switch_loop_module)
     paths["coredsl_iss_structured_mlir"].write_text(switch_loop_text, encoding="utf-8")
@@ -645,6 +689,7 @@ def _lower_coredsl_project(manifest_path: Path) -> tuple[dict[str, Path], str]:
             "coredsl_structural_mlir": str(paths["coredsl_structural_mlir"]),
             "coredsl_executable_mlir": str(paths["coredsl_executable_mlir"]),
             "coredsl_iss_structured_mlir": str(paths["coredsl_iss_structured_mlir"]),
+            "coredsl_spechls_optimized_mlir": str(paths["coredsl_spechls_optimized_mlir"]),
             "coredsl_simulator_c": str(paths["coredsl_simulator_c"]),
             "coredsl_simulator_elf_runner_c": str(paths["coredsl_simulator_elf_runner_c"]),
             "coredsl_simulator_llvm": str(paths["coredsl_simulator_llvm"]),
@@ -683,6 +728,7 @@ def _lower_coredsl_project(manifest_path: Path) -> tuple[dict[str, Path], str]:
             "coredsl_structural_mlir": str(paths["coredsl_structural_mlir"]),
             "coredsl_executable_mlir": str(paths["coredsl_executable_mlir"]),
             "coredsl_iss_structured_mlir": str(paths["coredsl_iss_structured_mlir"]),
+            "coredsl_spechls_optimized_mlir": str(paths["coredsl_spechls_optimized_mlir"]),
             "coredsl_simulator_c": str(paths["coredsl_simulator_c"]),
             "coredsl_simulator_elf_runner_c": str(paths["coredsl_simulator_elf_runner_c"]),
             "coredsl_simulator_llvm": str(paths["coredsl_simulator_llvm"]),
@@ -738,6 +784,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"executable_mlir: {paths['coredsl_executable_mlir']}")
             print(f"iss_structured_mlir: {paths['coredsl_iss_structured_mlir']}")
             print(f"spechls_mlir: {paths['coredsl_spechls_mlir']}")
+            print(f"spechls_optimized_mlir: {paths['coredsl_spechls_optimized_mlir']}")
             print(f"prelegalized_ohls: {paths['coredsl_prelegalized_ohls']}")
             print(f"simulator_c: {paths['coredsl_simulator_c']}")
             print(f"simulator_elf_runner_c: {paths['coredsl_simulator_elf_runner_c']}")

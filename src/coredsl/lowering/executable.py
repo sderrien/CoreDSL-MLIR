@@ -70,6 +70,7 @@ from coredsl.parser.ast import (
     IntLiteralExpr,
     ReferenceExpr,
     ReturnStatement,
+    SliceExpr,
     SourceFile,
     Statement,
     SwitchGroup,
@@ -80,7 +81,7 @@ from coredsl.parser.ast import (
 )
 
 from coredsl.ir.dialect import ExecutableInstructionOp, ExecutableYieldOp, ImportOp, IsaOp, ProgramOp, SectionOp, StateReadOp, StateUpdateOp
-from coredsl.model.iss_model import InstructionSpec, IssModel, StateSpec, build_iss_model
+from coredsl.model.iss_model import InstructionSpec, IssModel, StateSpec, build_iss_model, with_state_depth_overrides
 from .structural import _lower_attribute, _lower_encoding
 from .semantic import (
     CoreDSLLoweringError,
@@ -138,7 +139,12 @@ BUILTIN_CALL_SIGNATURES: Mapping[str, FunctionSignature] = {
 }
 
 
-def lower_source_to_executable_coredsl_module(source: SourceFile, *, isa_name: str | None = None) -> ModuleOp:
+def lower_source_to_executable_coredsl_module(
+    source: SourceFile,
+    *,
+    isa_name: str | None = None,
+    state_depth_overrides: Mapping[str, int] | None = None,
+) -> ModuleOp:
     """Lower a CoreDSL source file to executable CoreDSL MLIR.
 
     Role:
@@ -152,7 +158,7 @@ def lower_source_to_executable_coredsl_module(source: SourceFile, *, isa_name: s
     retaining the CoreDSL ISA/instruction structure for inspection.
     """
 
-    model = build_iss_model(source, isa_name=isa_name)
+    model = with_state_depth_overrides(build_iss_model(source, isa_name=isa_name), state_depth_overrides)
     state_globals = tuple(_lower_state_global(state) for state in model.state)
     state_global_by_name = {global_state.state.name: global_state for global_state in state_globals}
     inline_functions = _collect_inline_functions(model)
@@ -778,6 +784,8 @@ class _ExecutableInstructionLowerer(_FunctionBodyLowerer):
 
         if isinstance(expr, IndexExpr):
             return self.lower_index_expr(expr)
+        if isinstance(expr, SliceExpr):
+            return self.lower_slice_expr(expr)
         return super().lower_expr(expr)
 
     def lower_reference(self, expr: ReferenceExpr) -> LoweredValue:
@@ -855,6 +863,9 @@ class _ExecutableInstructionLowerer(_FunctionBodyLowerer):
         opaque assignment expression attributes.
         """
 
+        if isinstance(expr.lhs, SliceExpr):
+            return self.lower_array_slice_assignment(expr)
+
         array_lvalue = self.lower_array_lvalue(expr.lhs)
         if array_lvalue is not None:
             binding, index, value_type, signed = array_lvalue
@@ -897,6 +908,167 @@ class _ExecutableInstructionLowerer(_FunctionBodyLowerer):
         self.append(memref.StoreOp.get(value.value, ref, indices))
         self.mark_lvalue_initialized(expr.lhs)
         return value
+
+    def lower_slice_expr(self, expr: SliceExpr) -> LoweredValue:
+        """Extract a statically selected bit range from one integer rvalue.
+
+        Role:
+        Make CoreDSL vector-lane expressions such as `V[vs1][15:8]` available to
+        executable and SpecHLS lowering as a typed `comb.extract` value.
+
+        Goal:
+        Preserve the source-declared packed-SIMD lane width instead of widening a
+        vector register to a host integer representation before lane arithmetic.
+        """
+
+        value = self.lower_expr(expr.base)
+        if not isinstance(value.value.type, IntegerType):
+            _raise(expr, "bit slicing requires an integer value")
+        if isinstance(expr.left, IntLiteralExpr) and (expr.right is None or isinstance(expr.right, IntLiteralExpr)):
+            low, width = self._static_slice_range(expr)
+            if low + width > int(value.value.type.width.data):
+                _raise(expr, "bit slice exceeds its integer source width")
+            extract = comb.ExtractOp(value.value, IntegerAttr(low, i32), IntegerType(width))
+            self.append(extract)
+            return LoweredValue(extract.result, value.signed)
+
+        dynamic = self._dynamic_slice_range(expr)
+        if dynamic is None:
+            _raise(expr, "dynamic bit slice must have the form base[low + constant:low]")
+        low_expr, width = dynamic
+        shift = self.coerce(self.lower_expr(low_expr), value.value.type, False, low_expr)
+        shifted = arith.ShRUIOp(value.value, shift.value)
+        self.append(shifted)
+        lane_type = IntegerType(width)
+        lane = arith.TruncIOp(shifted.result, lane_type)
+        self.append(lane)
+        return LoweredValue(lane.result, value.signed)
+
+    def lower_array_slice_assignment(self, expr: AssignmentExpr) -> LoweredValue:
+        """Lower a static slice write to one array element as a read-modify-write.
+
+        Role:
+        Translate packed-SIMD updates such as `V[vd][31:0] = ...` into one read
+        of the selected vector register, a replacement of its specified bit range,
+        and one normal value-semantic architectural array update.
+
+        Goal:
+        Retain untouched vector lanes exactly while presenting the final full-width
+        register write through the existing `coredsl.state.update` representation.
+        """
+
+        if expr.op != "=":
+            _raise(expr, "compound assignment to an architectural vector slice is not supported")
+        if not isinstance(expr.lhs.base, IndexExpr):
+            _raise(expr.lhs, "bit-slice assignment requires an indexed architectural array element")
+        array_lvalue = self.lower_array_lvalue(expr.lhs.base)
+        if array_lvalue is None:
+            _raise(expr.lhs, "bit-slice assignment requires value-semantic architectural array state")
+        binding, index, element_type, signed = array_lvalue
+        if not isinstance(element_type, IntegerType):
+            _raise(expr.lhs, "bit-slice assignment requires an integer array element type")
+        low, width = self._static_slice_range(expr.lhs)
+        total_width = int(element_type.width.data)
+        if low + width > total_width:
+            _raise(expr.lhs, "bit-slice assignment exceeds its architectural element width")
+
+        # Read the unmodified register once, then splice the new lane between its
+        # high and low preserved ranges in most-significant to least-significant order.
+        current = self.lower_index_expr(expr.lhs.base)
+        replacement = self.coerce(self.lower_expr(expr.rhs), IntegerType(width), signed, expr)
+        pieces: list[SSAValue] = []
+        high_width = total_width - (low + width)
+        if high_width:
+            high = comb.ExtractOp(current.value, IntegerAttr(low + width, i32), IntegerType(high_width))
+            self.append(high)
+            pieces.append(high.result)
+        pieces.append(replacement.value)
+        if low:
+            low_bits = comb.ExtractOp(current.value, IntegerAttr(0, i32), IntegerType(low))
+            self.append(low_bits)
+            pieces.append(low_bits.result)
+        if len(pieces) == 1:
+            updated = pieces[0]
+        else:
+            concat = comb.ConcatOp(pieces, element_type)
+            self.append(concat)
+            updated = concat.result
+        self.update_array_lvalue(binding, index, updated)
+        self.mark_lvalue_initialized(expr.lhs.base)
+        return replacement
+
+    def _static_slice_range(self, expr: SliceExpr) -> tuple[int, int]:
+        """Return the low bit and width for one source-level constant slice.
+
+        Role:
+        Convert inclusive CoreDSL ranges like `[31:16]` to the low-bit plus width
+        convention used by `comb.extract` and the slice update reconstruction.
+
+        Goal:
+        Reject dynamic or malformed ranges early because variable part-selects do
+        not have a direct fixed-width CoreDSL executable lowering yet.
+        """
+
+        if not isinstance(expr.left, IntLiteralExpr):
+            _raise(expr.left, "bit slice bounds must be integer literals")
+        right_expr = expr.right if expr.right is not None else expr.left
+        if not isinstance(right_expr, IntLiteralExpr):
+            _raise(right_expr, "bit slice bounds must be integer literals")
+        left = int(expr.left.value)
+        right = int(right_expr.value)
+        if left < 0 or right < 0:
+            _raise(expr, "bit slice bounds must be non-negative")
+        return min(left, right), abs(left - right) + 1
+
+    def _dynamic_slice_range(self, expr: SliceExpr) -> tuple[Expr, int] | None:
+        """Recognize a fixed-width dynamic part-select expressed from its low bit.
+
+        Role:
+        Support the SIMD128 shuffle source syntax `value[low + 31:low]` without
+        introducing a variable-width IR operation.
+
+        Goal:
+        Lower a dynamic lane selection to shift-plus-truncate while retaining a
+        statically known result width required by typed MLIR operations.
+        """
+
+        if expr.right is None or not isinstance(expr.left, BinaryExpr) or expr.left.op != "+":
+            return None
+        if not self._same_slice_expression(expr.left.lhs, expr.right) or not isinstance(expr.left.rhs, IntLiteralExpr):
+            return None
+        high_offset = int(expr.left.rhs.value)
+        if high_offset < 0:
+            return None
+        return expr.right, high_offset + 1
+
+    def _same_slice_expression(self, lhs: Expr, rhs: Expr) -> bool:
+        """Compare the limited index-expression shapes accepted by dynamic slices.
+
+        Role:
+        Match separately parsed source expressions such as the two occurrences of
+        `imm[1:0] * 32` in a shuffle part-select without relying on source-location
+        identity carried by the AST nodes.
+
+        Goal:
+        Ensure `base[low + constant:low]` really uses the same dynamic low bound
+        on both sides before replacing it with shift-plus-truncate operations.
+        """
+
+        if isinstance(lhs, IntLiteralExpr) and isinstance(rhs, IntLiteralExpr):
+            return lhs.value == rhs.value
+        if isinstance(lhs, ReferenceExpr) and isinstance(rhs, ReferenceExpr):
+            return lhs.name == rhs.name
+        if isinstance(lhs, IndexExpr) and isinstance(rhs, IndexExpr):
+            return self._same_slice_expression(lhs.base, rhs.base) and self._same_slice_expression(lhs.index, rhs.index)
+        if isinstance(lhs, SliceExpr) and isinstance(rhs, SliceExpr):
+            return (
+                self._same_slice_expression(lhs.base, rhs.base)
+                and self._same_slice_expression(lhs.left, rhs.left)
+                and ((lhs.right is None and rhs.right is None) or (lhs.right is not None and rhs.right is not None and self._same_slice_expression(lhs.right, rhs.right)))
+            )
+        if isinstance(lhs, BinaryExpr) and isinstance(rhs, BinaryExpr):
+            return lhs.op == rhs.op and self._same_slice_expression(lhs.lhs, rhs.lhs) and self._same_slice_expression(lhs.rhs, rhs.rhs)
+        return False
 
     def lower_lvalue(self, expr: Expr) -> tuple[SSAValue, list[SSAValue], Attribute, bool | None]:
         """Return the memref, indices, element type, and signedness for an lvalue.

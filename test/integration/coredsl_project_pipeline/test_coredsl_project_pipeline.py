@@ -100,6 +100,7 @@ def test_ohls_cli_coredsl2ohls_generates_verified_ohls(tmp_path: Path) -> None:
     executable_path = tmp_path / "output" / "coredsl" / "02-executable" / "rv32i_cli.coredsl.exec.mlir"
     iss_structured_path = tmp_path / "output" / "coredsl" / "03-iss-structured" / "rv32i_cli.iss.structured.mlir"
     spechls_path = tmp_path / "output" / "coredsl" / "04-spechls" / "rv32i_cli.spechls.mlir"
+    optimized_spechls_path = tmp_path / "output" / "coredsl" / "04-spechls-opt" / "rv32i_cli.optimized.spechls.mlir"
     prelegalized_path = tmp_path / "output" / "coredsl" / "prelegalized" / "rv32i_cli.ohls.mlir"
     simulator_c_path = tmp_path / "output" / "coredsl" / "simulator" / "rv32i_cli.rv32i_iss.c"
     simulator_elf_runner_path = tmp_path / "output" / "coredsl" / "simulator" / "rv32i_cli.rv32i_elf_runner.c"
@@ -115,6 +116,7 @@ def test_ohls_cli_coredsl2ohls_generates_verified_ohls(tmp_path: Path) -> None:
     assert executable_path.exists()
     assert iss_structured_path.exists()
     assert spechls_path.exists()
+    assert optimized_spechls_path.exists()
     assert prelegalized_path.exists()
     assert simulator_c_path.exists()
     assert simulator_elf_runner_path.exists()
@@ -151,6 +153,7 @@ def test_ohls_cli_coredsl2ohls_generates_verified_ohls(tmp_path: Path) -> None:
     assert project["artifacts"]["coredsl_switch_loop_mlir"]["path"] == str(switch_loop_path)
     assert project["artifacts"]["coredsl_prelegalized_ohls"]["path"] == str(prelegalized_path)
     assert project["artifacts"]["coredsl_spechls_mlir"]["path"] == str(spechls_path)
+    assert project["artifacts"]["coredsl_spechls_optimized_mlir"]["path"] == str(optimized_spechls_path)
     assert project["artifacts"]["coredsl_structural_mlir"]["path"] == str(structural_path)
     assert project["artifacts"]["coredsl_executable_mlir"]["path"] == str(executable_path)
     assert project["artifacts"]["coredsl_iss_structured_mlir"]["path"] == str(iss_structured_path)
@@ -174,6 +177,7 @@ def test_ohls_cli_coredsl2ohls_generates_verified_ohls(tmp_path: Path) -> None:
     assert array_project["artifacts"]["coredsl_switch_loop_mlir"]["path"] == str(switch_loop_path)
     assert array_project["artifacts"]["coredsl_prelegalized_ohls"]["path"] == str(prelegalized_path)
     assert array_project["artifacts"]["coredsl_spechls_mlir"]["path"] == str(spechls_path)
+    assert array_project["artifacts"]["coredsl_spechls_optimized_mlir"]["path"] == str(optimized_spechls_path)
 
     spechls_module = Parser(
         _spechls_context(),
@@ -195,6 +199,11 @@ def test_ohls_cli_coredsl2ohls_generates_verified_ohls(tmp_path: Path) -> None:
     assert not any(isinstance(op, scf.WhileOp) for op in spechls_ops)
     assert not any(isinstance(op, (CoreDSLStateReadOp, CoreDSLStateUpdateOp, SelectNOp, EncoderOp, PcAdvanceOp, ExtractMatchAnyOp)) for op in spechls_ops)
     assert not any(str(op.name).startswith("coredsl.") for op in spechls_ops)
+    assert not any(str(op.name).startswith("vector.") for op in spechls_ops)
+
+    optimized_spechls = optimized_spechls_path.read_text(encoding="utf-8")
+    assert optimized_spechls
+    assert "vector." not in optimized_spechls
 
     simulator_c = simulator_c_path.read_text(encoding="utf-8")
     assert "for (uint32_t step = 0; step < max_steps; ++step)" in simulator_c

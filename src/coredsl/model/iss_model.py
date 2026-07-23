@@ -13,7 +13,7 @@ or printed MLIR/OHLS text.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable, Mapping
 
 from xdsl.dialects.builtin import IntegerType, i1
@@ -187,6 +187,31 @@ def build_iss_model(source: SourceFile, *, isa_name: str | None = None) -> IssMo
     _check_decode_overlap(instructions)
     pc_name = _choose_pc_name(state)
     return IssModel(isa, widths.pop(), state, instructions, pc_name, constants)
+
+
+def with_state_depth_overrides(model: IssModel, overrides: Mapping[str, int] | None = None) -> IssModel:
+    """Return a model with explicit finite depths for declared array state.
+
+    Backends that require finite storage, such as OHLS and SpecHLS, must use the
+    same typed override rather than silently lowering an architectural 4 GiB
+    memory declaration with incompatible target-specific limits.
+    """
+
+    if not overrides:
+        return model
+    state_by_name = {state.name: state for state in model.state}
+    for name, depth in overrides.items():
+        state = state_by_name.get(name)
+        if state is None:
+            raise CoreDSLLoweringError(f"state-depth override names unknown state '{name}'")
+        if not state.declarator.dimensions:
+            raise CoreDSLLoweringError(f"state-depth override requires array state '{name}'")
+        if int(depth) <= 0:
+            raise CoreDSLLoweringError(f"state-depth override for '{name}' must be positive, got {depth}")
+    return replace(
+        model,
+        state=tuple(replace(state, depth=int(overrides.get(state.name, state.depth))) for state in model.state),
+    )
 
 
 def _flatten_isa(source: SourceFile, isa_name: str | None) -> IsaDef:

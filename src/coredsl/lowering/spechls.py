@@ -27,9 +27,12 @@ from spechls.dialect import GammaOp as SpecHLSGammaOp
 from spechls.dialect import KernelOp as SpecHLSKernelOp
 from spechls.dialect import LoadOp as SpecHLSLoadOp
 from spechls.dialect import MuOp as SpecHLSMuOp
+from spechls.dialect import CommitOp as SpecHLSCommitOp
+from spechls.dialect import StructType as SpecHLSStructType
+from spechls.dialect import TaskOp as SpecHLSTaskOp
 from xdsl.context import Context
 from xdsl.dialects import arith, comb, func, scf, vector
-from xdsl.dialects.builtin import DenseIntOrFPElementsAttr, FunctionType, IndexType, IntAttr, IntegerAttr, IntegerType, ModuleOp, VectorType, i1, i32
+from xdsl.dialects.builtin import ArrayAttr, DenseIntOrFPElementsAttr, FunctionType, IndexType, IntAttr, IntegerAttr, IntegerType, ModuleOp, StringAttr, VectorType, i1, i32
 from xdsl.ir import Attribute, Block, Operation, Region, SSAValue
 from xdsl.passes import ModulePass
 
@@ -94,6 +97,8 @@ def _signature_type_to_spechls(ty: Attribute) -> Attribute:
 
     if isinstance(ty, VectorType):
         return _array_type_from_vector(ty)
+    if isinstance(ty, IndexType):
+        return i32
     return ty
 
 
@@ -130,7 +135,9 @@ class _KernelLowerer:
         self.run_func = run_func
         self.block = Block(arg_types=[_signature_type_to_spechls(ty) for ty in run_func.function_type.inputs.data])
         self.value_map: dict[SSAValue, SSAValue] = {}
+        self.vector_lanes: dict[SSAValue, tuple[SSAValue, ...]] = {}
         self.gamma_index = 0
+        self.gamma_selectors: list[SSAValue] = []
 
     def lower(self) -> SpecHLSKernelOp:
         """Build the SpecHLS kernel for the configured run function.
@@ -161,6 +168,7 @@ class _KernelLowerer:
         for mu, next_value in zip(mu_ops, next_values, strict=True):
             mu.operands[1] = next_value
 
+        self._append_gamma_profile_task()
         exit_guard = self._invert_i1(active)
         self._append(SpecHLSExitOp(exit_guard, exit_values))
 
@@ -169,6 +177,40 @@ class _KernelLowerer:
             [_signature_type_to_spechls(ty) for ty in self.run_func.function_type.outputs.data],
         )
         return SpecHLSKernelOp(self.run_func.sym_name.data, kernel_type, Region(self.block))
+
+    def _append_gamma_profile_task(self) -> None:
+        """Wrap the kernel's real gamma selectors in one task/commit observation boundary.
+
+        Role:
+        Materialize a SpecHLS task executed once per ISS kernel iteration so the
+        task-based gamma instrumentation pass can assign profiling IDs and insert
+        its trace call before a valid `spechls.commit` terminator.
+
+        Goal:
+        Preserve the direct CoreDSL loop data path while exposing the same selector
+        values through the task/commit model expected by SpecHLS profiling passes.
+        """
+
+        if not self.gamma_selectors:
+            return
+        task_block = Block(arg_types=[selector.type for selector in self.gamma_selectors])
+        mirrored: list[SSAValue] = []
+        for index, selector in enumerate(task_block.args):
+            if not isinstance(selector.type, IntegerType):
+                raise CoreDSLSpecHLSLoweringError("gamma profiling task selectors must be integer typed")
+            zero = arith.ConstantOp.from_int_and_width(0, selector.type)
+            task_block.add_op(zero)
+            mirror = SpecHLSGammaOp(f"profile_gamma_{index}", selector, [selector, zero.result])
+            task_block.add_op(mirror)
+            mirrored.append(mirror.result)
+        enabled = arith.ConstantOp.from_int_and_width(1, i1)
+        task_block.add_op(enabled)
+        task_block.add_op(SpecHLSCommitOp([enabled.result, *mirrored]))
+        field_names = [StringAttr("enable"), *(StringAttr(f"gamma_{index}") for index in range(len(mirrored)))]
+        field_types = [i1, *(value.type for value in mirrored)]
+        task_type = SpecHLSStructType(StringAttr(f"{self.run_func.sym_name.data}_profile_commit"), ArrayAttr(field_names), ArrayAttr(field_types))
+        task = SpecHLSTaskOp(task_type, f"{self.run_func.sym_name.data}_gamma_profile", self.gamma_selectors, Region(task_block))
+        self._append(task)
 
     def _find_single_while(self) -> scf.WhileOp:
         """Return the single top-level `scf.while` in the run function.
@@ -335,6 +377,24 @@ class _KernelLowerer:
         if isinstance(op, ExtractMatchAnyOp):
             self._lower_extract_match_any(op)
             return
+        if isinstance(op, arith.ConstantOp) and isinstance(op.result.type, IndexType):
+            self._lower_index_constant(op)
+            return
+        if isinstance(op, arith.IndexCastOp):
+            self._lower_index_cast(op)
+            return
+        if isinstance(op, (arith.AddiOp, arith.SubiOp, arith.MuliOp)) and isinstance(op.result.type, IndexType):
+            self._lower_index_arithmetic(op)
+            return
+        if isinstance(op, arith.ConstantOp) and isinstance(op.result.type, VectorType):
+            self._lower_vector_constant(op)
+            return
+        if isinstance(op, vector.InsertOp):
+            self._lower_vector_insert(op)
+            return
+        if isinstance(op, vector.ExtractOp):
+            self._lower_vector_extract(op)
+            return
         if isinstance(op, (scf.WhileOp, scf.ConditionOp, scf.YieldOp, func.ReturnOp)):
             raise CoreDSLSpecHLSLoweringError(f"unsupported structured control op in SpecHLS lowering: {op.name}")
         if op.regions:
@@ -343,8 +403,10 @@ class _KernelLowerer:
             raise CoreDSLSpecHLSLoweringError(f"unsupported CoreDSL op in SpecHLS lowering: {op.name}")
 
         cloned = op.clone(value_mapper=self.value_map)
-        if any(isinstance(operand.type, SpecHLSArrayType) for operand in cloned.operands):
+        if any(isinstance(operand.type, (SpecHLSArrayType, VectorType)) for operand in cloned.operands):
             raise CoreDSLSpecHLSLoweringError(f"generic op {op.name} cannot consume SpecHLS array values")
+        if any(isinstance(result.type, VectorType) for result in cloned.results):
+            raise CoreDSLSpecHLSLoweringError(f"generic op {op.name} cannot produce transient vector values")
         self._append(cloned)
         for old, new in zip(op.results, cloned.results, strict=True):
             self.value_map[old] = new
@@ -357,8 +419,8 @@ class _KernelLowerer:
         state, including contiguous vector-mode memory fetch/load operations.
 
         Goal:
-        Emit explicit `spechls.load` nodes for architectural arrays while keeping
-        transient packed byte vectors available to existing vector/comb consumers.
+        Emit explicit `spechls.load` nodes for architectural arrays and represent
+        transient multi-lane reads as typed scalar lane tuples, not `vector` IR.
         """
 
         state = self._lookup(op.state)
@@ -378,14 +440,23 @@ class _KernelLowerer:
 
         if op.index is None:
             raise CoreDSLSpecHLSLoweringError("array state.read requires an index")
-        index = self._lookup(op.index)
+        index = self._array_index(self._lookup(op.index))
         lanes = _state_vector_lanes(op)
         if lanes == 1:
             load = SpecHLSLoadOp(state, index)
             self._append(load)
             value = load.result
         else:
-            value = self._load_vector_lanes(state, index, lanes, op.value.type)
+            lane_values = self._load_vector_lanes(state, index, lanes, op.value.type)
+            if guard is not None:
+                if passthru is None:
+                    raise CoreDSLSpecHLSLoweringError("guarded array state.read requires passthru")
+                lane_values = tuple(
+                    self._gamma(guard, [self._vector_lane(passthru, offset), lane])
+                    for offset, lane in enumerate(lane_values)
+                )
+            self.vector_lanes[op.value] = lane_values
+            return
         if guard is not None:
             if passthru is None:
                 raise CoreDSLSpecHLSLoweringError("guarded array state.read requires passthru")
@@ -405,21 +476,22 @@ class _KernelLowerer:
         """
 
         state = self._lookup(op.state)
-        value = self._lookup(op.value)
         guard = self._lookup(op.guard) if op.guard is not None else None
 
         if not isinstance(state.type, SpecHLSArrayType):
             if op.index is not None:
                 raise CoreDSLSpecHLSLoweringError("scalar state.update must not have an index after type conversion")
+            value = self._lookup(op.value)
             self.value_map[op.out] = value if guard is None else self._gamma(guard, [state, value])
             return
 
         if op.index is None:
             raise CoreDSLSpecHLSLoweringError("array state.update requires an index")
-        index = self._lookup(op.index)
+        index = self._array_index(self._lookup(op.index))
         write_guard = guard if guard is not None else self._constant(1, i1)
         lanes = _state_vector_lanes(op)
         if lanes == 1:
+            value = self._lookup(op.value)
             alpha = SpecHLSAlphaOp(state, index, value, write_guard)
             self._append(alpha)
             self.value_map[op.out] = alpha.result
@@ -427,7 +499,7 @@ class _KernelLowerer:
 
         current = state
         for offset in range(lanes):
-            lane = self._extract_vector_lane(value, offset)
+            lane = self._vector_lane(op.value, offset)
             lane_index = self._index_with_offset(index, offset)
             alpha = SpecHLSAlphaOp(current, lane_index, lane, write_guard)
             self._append(alpha)
@@ -505,49 +577,130 @@ class _KernelLowerer:
             raise CoreDSLSpecHLSLoweringError("extract_match_any requires at least one case")
         self.value_map[op.result] = result
 
-    def _load_vector_lanes(self, array: SSAValue, index: SSAValue, lanes: int, result_type: Attribute) -> SSAValue:
-        """Build a transient vector from adjacent SpecHLS array loads.
+    def _load_vector_lanes(self, array: SSAValue, index: SSAValue, lanes: int, result_type: Attribute) -> tuple[SSAValue, ...]:
+        """Build typed scalar lanes from adjacent SpecHLS array loads.
 
         Role:
         Implement CoreDSL vector-mode reads such as `%MEM[%pc x 4]` as individual
         `spechls.load` nodes packed into the existing transient vector type.
 
         Goal:
-        Preserve the existing byte assembly logic, which consumes `vector.extract`
-        operations, while representing memory itself as a SpecHLS array.
+        Remove upstream `vector` operations before serialization because the
+        SpecHLS optimizer does not register the vector dialect.
         """
 
         if not isinstance(result_type, VectorType):
             raise CoreDSLSpecHLSLoweringError("vector-mode state.read result must be a vector")
-        zero = arith.ConstantOp(DenseIntOrFPElementsAttr.from_list(result_type, [0] * lanes), result_type)
-        self._append(zero)
-        packed = zero.result
+        lane_values: list[SSAValue] = []
         for offset in range(lanes):
             lane_index = self._index_with_offset(index, offset)
             load = SpecHLSLoadOp(array, lane_index)
             self._append(load)
-            insert = vector.InsertOp(load.result, packed, [offset], result_type)
-            self._append(insert)
-            packed = insert.result
-        return packed
+            lane_values.append(load.result)
+        return tuple(lane_values)
 
-    def _extract_vector_lane(self, value: SSAValue, offset: int) -> SSAValue:
-        """Extract one scalar lane from a transient vector payload.
+    def _lower_vector_insert(self, op: vector.InsertOp) -> None:
+        """Lower one static vector insert by replacing one scalar lane mapping."""
+
+        offset = self._static_vector_offset(op)
+        source = self._lookup(op.source)
+        lanes = list(self._vector_lanes(op.dest))
+        if offset >= len(lanes):
+            raise CoreDSLSpecHLSLoweringError(f"vector.insert lane {offset} exceeds {len(lanes)} lanes")
+        lanes[offset] = source
+        self.vector_lanes[op.result] = tuple(lanes)
+
+    def _lower_vector_constant(self, op: arith.ConstantOp) -> None:
+        """Expand a rank-1 integer vector constant into scalar lane constants."""
+
+        vector_type = op.result.type
+        assert isinstance(vector_type, VectorType)
+        if not isinstance(op.value, DenseIntOrFPElementsAttr) or not isinstance(vector_type.element_type, (IntegerType, IndexType)):
+            raise CoreDSLSpecHLSLoweringError("SpecHLS lowering supports only integer dense vector constants")
+        values = op.value.get_values()
+        if vector_type.get_num_dims() != 1 or len(values) != vector_type.get_shape()[0]:
+            raise CoreDSLSpecHLSLoweringError("vector constant element count does not match its type")
+        self.vector_lanes[op.result] = tuple(self._constant(int(value), vector_type.element_type) for value in values)
+
+    def _lower_index_constant(self, op: arith.ConstantOp) -> None:
+        """Represent an MLIR index constant as an RV32 unsigned integer constant."""
+
+        value = op.value
+        if not isinstance(value, IntegerAttr):
+            raise CoreDSLSpecHLSLoweringError("SpecHLS lowering supports only integer index constants")
+        self.value_map[op.result] = self._constant(int(value.value.data), i32)
+
+    def _lower_index_cast(self, op: arith.IndexCastOp) -> None:
+        """Eliminate index casts while preserving integer widths at the C++ boundary."""
+
+        value = self._lookup(op.input)
+        if isinstance(op.result.type, IndexType):
+            if isinstance(value.type, IntegerType) and int(value.type.width.data) < 32:
+                extend = arith.ExtUIOp(value, i32)
+                self._append(extend)
+                value = extend.result
+            self.value_map[op.result] = value
+            return
+        if isinstance(op.input.type, IndexType) and isinstance(op.result.type, IntegerType):
+            target = op.result.type
+            if int(target.width.data) < 32:
+                truncate = arith.TruncIOp(value, target)
+                self._append(truncate)
+                value = truncate.result
+        self.value_map[op.result] = value
+
+    def _lower_index_arithmetic(self, op: arith.AddiOp | arith.SubiOp | arith.MuliOp) -> None:
+        """Lower index arithmetic to the corresponding RV32 integer operation."""
+
+        lhs = self._lookup(op.lhs)
+        rhs = self._lookup(op.rhs)
+        if isinstance(op, arith.AddiOp):
+            lowered = arith.AddiOp(lhs, rhs)
+        elif isinstance(op, arith.SubiOp):
+            lowered = arith.SubiOp(lhs, rhs)
+        else:
+            lowered = arith.MuliOp(lhs, rhs)
+        self._append(lowered)
+        self.value_map[op.result] = lowered.result
+
+    def _lower_vector_extract(self, op: vector.ExtractOp) -> None:
+        """Lower one static scalar vector extract to its mapped lane value."""
+
+        if isinstance(op.result.type, VectorType):
+            raise CoreDSLSpecHLSLoweringError("SpecHLS lowering does not support vector.extract subvector results")
+        self.value_map[op.result] = self._vector_lane(op.vector, self._static_vector_offset(op))
+
+    def _vector_lane(self, value: SSAValue, offset: int) -> SSAValue:
+        """Return one scalar lane from a transient source vector mapping.
 
         Role:
         Support lowering of CoreDSL vector-mode state updates into one alpha write
         per adjacent array lane.
 
         Goal:
-        Keep stores byte-lane-accurate without inventing a bulk array-write op that
-        SpecHLS does not currently expose.
+        Keep stores byte-lane-accurate without emitting a vector dialect operation.
         """
 
-        if not isinstance(value.type, VectorType):
-            raise CoreDSLSpecHLSLoweringError("vector-mode state.update value must be a vector")
-        extract = vector.ExtractOp(value, [offset], value.type.element_type)
-        self._append(extract)
-        return extract.result
+        lanes = self._vector_lanes(value)
+        if offset < 0 or offset >= len(lanes):
+            raise CoreDSLSpecHLSLoweringError(f"vector lane {offset} exceeds {len(lanes)} lanes")
+        return lanes[offset]
+
+    def _vector_lanes(self, value: SSAValue) -> tuple[SSAValue, ...]:
+        """Return an existing lane mapping for one rank-1 transient vector."""
+
+        lanes = self.vector_lanes.get(value)
+        if lanes is None:
+            raise CoreDSLSpecHLSLoweringError(f"no scalar-lane mapping for vector value of type {value.type}")
+        return lanes
+
+    def _static_vector_offset(self, op: vector.InsertOp | vector.ExtractOp) -> int:
+        """Return the supported rank-1 static lane position for one vector op."""
+
+        position = op.get_mixed_position()
+        if len(position) != 1 or not isinstance(position[0], int):
+            raise CoreDSLSpecHLSLoweringError(f"SpecHLS lowering requires a static rank-1 vector position, got {position}")
+        return position[0]
 
     def _gamma(self, selector: SSAValue, values: Sequence[SSAValue]) -> SSAValue:
         """Append a named SpecHLS gamma mux and return its result.
@@ -563,6 +716,7 @@ class _KernelLowerer:
         gamma = SpecHLSGammaOp(f"gamma_{self.gamma_index}", selector, list(values))
         self.gamma_index += 1
         self._append(gamma)
+        self.gamma_selectors.append(selector)
         return gamma.result
 
     def _invert_i1(self, value: SSAValue) -> SSAValue:
@@ -599,6 +753,15 @@ class _KernelLowerer:
         add = arith.AddiOp(index, offset_const, index.type)
         self._append(add)
         return add.result
+
+    def _array_index(self, value: SSAValue) -> SSAValue:
+        """Convert an MLIR index value to the integer index type SpecHLS requires."""
+
+        if not isinstance(value.type, IndexType):
+            return value
+        cast = arith.IndexCastOp(value, i32)
+        self._append(cast)
+        return cast.result
 
     def _constant(self, value: int, ty: Attribute) -> SSAValue:
         """Append an integer/index constant and return its SSA result.

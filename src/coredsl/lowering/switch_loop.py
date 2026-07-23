@@ -36,7 +36,7 @@ from coredsl.parser.ast import SourceFile
 from coredsl.transforms.decode_simplification import CoreDSLMergeExtractMatchAnyPass
 from coredsl.ir.dialect import DecodeCaseAttr, EncoderOp, ExecutableInstructionOp, ExecutableYieldOp, ExtractMatchAnyOp, PcAdvanceOp, SelectNOp, StateReadOp, StateUpdateOp
 from .executable import lower_source_to_executable_coredsl_module
-from coredsl.model.iss_model import FieldSpec, InstructionSpec, IssModel, build_iss_model
+from coredsl.model.iss_model import FieldSpec, InstructionSpec, IssModel, build_iss_model, with_state_depth_overrides
 from .semantic import CoreDSLLoweringError
 
 
@@ -77,7 +77,12 @@ class InlinedInstructionResult:
     pc_written: SSAValue
 
 
-def lower_source_to_switch_loop_coredsl_module(source: SourceFile, *, isa_name: str | None = None) -> ModuleOp:
+def lower_source_to_switch_loop_coredsl_module(
+    source: SourceFile,
+    *,
+    isa_name: str | None = None,
+    state_depth_overrides: Mapping[str, int] | None = None,
+) -> ModuleOp:
     """Lower a CoreDSL source file to executable CoreDSL plus switch-loop MLIR.
 
     Role:
@@ -90,8 +95,12 @@ def lower_source_to_switch_loop_coredsl_module(source: SourceFile, *, isa_name: 
     generation, without changing the OHLS scheduler input artifact.
     """
 
-    model = build_iss_model(source, isa_name=isa_name)
-    module = lower_source_to_executable_coredsl_module(source, isa_name=isa_name)
+    model = with_state_depth_overrides(build_iss_model(source, isa_name=isa_name), state_depth_overrides)
+    module = lower_source_to_executable_coredsl_module(
+        source,
+        isa_name=isa_name,
+        state_depth_overrides=state_depth_overrides,
+    )
     instructions = _executable_instruction_map(module)
     run = _lower_run_function(model, instructions)
     _hoist_structured_iss_side_effect_free_ops(run)

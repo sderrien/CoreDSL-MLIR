@@ -1,5 +1,11 @@
 CoreDSL MLIR/XDSL frontend
 
+## Tutorial
+
+See [`tutorial/tuto.md`](tutorial/tuto.md) for an end-to-end SIMD128 extension
+tutorial covering CoreDSL instruction semantics, custom LLVM toolchains,
+simulator generation, ELF execution, and SpecHLS IR.
+
 ## Source layout
 
 Implementation code lives in `src/coredsl/`. The package is separated by role:
@@ -35,9 +41,8 @@ include before `RISCVInstrGISel.td`, and, when given a configured build director
 rebuilds `llvm-mc` and `llvm-objdump`:
 
 ```sh
-coredsl-cli retarget-llvm \
-  --coredsl-file test/inputs/rv32i/SIMD128.core_desc --isa SIMD128 \
-  --llvm-source /path/to/llvm-project/llvm --llvm-build /path/to/llvm-build
+coredsl-cli -toolchain test/inputs/rv32i/SIMD128.core_desc --isa SIMD128 \
+  --llvm-source ../llvm-20.0/llvm --llvm-build ./build
 ```
 
 The generated feature emits a

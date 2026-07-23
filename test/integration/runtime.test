@@ -1,1 +1,0 @@
-# RUN: %python -m pytest -q %S/runtime

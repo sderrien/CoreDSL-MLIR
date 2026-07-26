@@ -4,6 +4,11 @@ import importlib.util
 from pathlib import Path
 import json
 
+from coredsl.cli import _canonicalize_spechls_source_module
+from coredsl.dialect import lower_coredsl_module_to_spechls, lower_source_to_switch_loop_coredsl_module
+from coredsl.parser import parse_file_with_imports
+from spechls.dialect import TaskOp
+
 FIXTURE_DIR = Path(__file__).resolve().parents[2] / "inputs" / "rv32i"
 CLI_PATH = Path(__file__).resolve().parents[3] / "tools" / "coredsl_cli.py"
 
@@ -78,3 +83,16 @@ def test_simd128_simulator_workspace_lowers_vector_slices_to_spechls(tmp_path: P
     assert "does not implement instruction 'VADD8'" in (simulator / "iss" / "llvm-iss-unavailable.txt").read_text(encoding="utf-8")
     generated_tests = json.loads((simulator / "prog" / "generated-tests.json").read_text(encoding="utf-8"))
     assert any(path.endswith("VADD8/smoke.s") for path in generated_tests["generated_smoke_tests"])
+
+
+def test_spechls_lowering_extracts_recurrence_scc_tasks() -> None:
+    """Outline typed SCC tasks before the serialized gamma-exploration input exists."""
+
+    source = parse_file_with_imports(FIXTURE_DIR / "RV32I.core_desc")
+    structured = lower_source_to_switch_loop_coredsl_module(source, isa_name="RV32I", state_depth_overrides={"MEM": 64})
+    _canonicalize_spechls_source_module(structured)
+    lowered = lower_coredsl_module_to_spechls(structured)
+
+    task_names = [task.sym_name.data for task in lowered.walk() if isinstance(task, TaskOp)]
+    assert "scc_0" in task_names
+    assert "rv32i_run_gamma_profile" in task_names

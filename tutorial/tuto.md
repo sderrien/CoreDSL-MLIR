@@ -471,6 +471,12 @@ spechls-opt iss.spechls.mlir --canonicalize --cse --simplify-gammas \
 non-uniform arms with a LUT-remapped selector and a gamma with one arm per
 distinct SSA value.
 
+Before the native optimizer runs, CoreDSL applies SpecHLS xDSL's
+`ExtractTasksPass`. It uses typed Tarjan SCC analysis to outline legal
+loop-carried recurrence components as `spechls.task` operations such as
+`scc_0`; gamma exploration therefore sees explicit task boundaries rather than
+the original monolithic kernel graph.
+
 ### Lab 6: Identify the important IR concepts
 
 Search the optimized IR for the following operations:

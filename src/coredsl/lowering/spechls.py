@@ -30,6 +30,7 @@ from spechls.dialect import MuOp as SpecHLSMuOp
 from spechls.dialect import CommitOp as SpecHLSCommitOp
 from spechls.dialect import StructType as SpecHLSStructType
 from spechls.dialect import TaskOp as SpecHLSTaskOp
+from spechls.transforms import ExtractTasksPass
 from xdsl.context import Context
 from xdsl.dialects import arith, comb, func, scf, vector
 from xdsl.dialects.builtin import ArrayAttr, DenseIntOrFPElementsAttr, FunctionType, IndexType, IntAttr, IntegerAttr, IntegerType, ModuleOp, StringAttr, VectorType, i1, i32
@@ -80,7 +81,7 @@ def _array_type_from_vector(ty: VectorType) -> SpecHLSArrayType:
 
     if ty.get_num_dims() != 1:
         raise CoreDSLSpecHLSLoweringError("SpecHLS state arrays require rank-1 vectors")
-    return SpecHLSArrayType.new([IntAttr(int(ty.get_shape()[0])), ty.element_type])
+    return SpecHLSArrayType(ty.element_type, int(ty.get_shape()[0]))
 
 
 def _signature_type_to_spechls(ty: Attribute) -> Attribute:
@@ -208,7 +209,7 @@ class _KernelLowerer:
         task_block.add_op(SpecHLSCommitOp([enabled.result, *mirrored]))
         field_names = [StringAttr("enable"), *(StringAttr(f"gamma_{index}") for index in range(len(mirrored)))]
         field_types = [i1, *(value.type for value in mirrored)]
-        task_type = SpecHLSStructType(StringAttr(f"{self.run_func.sym_name.data}_profile_commit"), ArrayAttr(field_names), ArrayAttr(field_types))
+        task_type = SpecHLSStructType(f"{self.run_func.sym_name.data}_profile_commit", field_names, field_types)
         task = SpecHLSTaskOp(task_type, f"{self.run_func.sym_name.data}_gamma_profile", self.gamma_selectors, Region(task_block))
         self._append(task)
 
@@ -844,7 +845,12 @@ def lower_coredsl_module_to_spechls(module: ModuleOp, *, target_name: str = "rv3
     """
 
     kernel = _KernelLowerer(_find_run_function(module, target_name)).lower()
-    return ModuleOp([kernel])
+    lowered = ModuleOp([kernel])
+    # Extract typed recurrence SCCs before native gamma simplification and
+    # speculation exploration consume the serialized SpecHLS artifact.
+    ExtractTasksPass().apply(Context(), lowered)
+    lowered.verify()
+    return lowered
 
 
 @dataclass(frozen=True)
@@ -873,11 +879,12 @@ class CoreDSLToSpecHLSPass(ModulePass):
         as the helper function.
         """
 
-        del ctx
         kernel = _KernelLowerer(_find_run_function(op, self.target_name)).lower()
         for existing in list(op.body.block.ops):
             op.body.block.erase_op(existing, safe_erase=False)
         op.body.block.add_op(kernel)
+        ExtractTasksPass().apply(ctx, op)
+        op.verify()
 
 
 __all__ = [

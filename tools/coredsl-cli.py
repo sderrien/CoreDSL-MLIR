@@ -10,6 +10,9 @@ sys.path.insert(0, str(repository_root))
 openhls_root = repository_root.parent / "OpenHLS"
 if openhls_root.is_dir():
     sys.path.insert(0, str(openhls_root))
+spechls_xdsl_root = repository_root.parent / "LOTR" / "spechls-circt" / "xdsl"
+if spechls_xdsl_root.is_dir():
+    sys.path.insert(0, str(spechls_xdsl_root))
 
 from tools.coredsl_cli import main
 
